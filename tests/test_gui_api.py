@@ -1,9 +1,21 @@
+import io
 import json
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tg_webm_converter.gui_api import run_from_request
+from tg_webm_converter.gui_api import main, run_from_request
+
+
+def test_reads_utf8_paths_independently_of_the_windows_code_page():
+    request = {"sourcePath": "검사 🎉.webm"}
+    raw = json.dumps(request, ensure_ascii=False).encode("utf-8")
+    stdin = io.TextIOWrapper(io.BytesIO(raw), encoding="cp1252")
+    with patch("sys.stdin", stdin), patch(
+        "tg_webm_converter.gui_api.run_from_request"
+    ) as run:
+        main()
+    run.assert_called_once_with(request)
 
 
 def test_run_from_request_emits_ndjson_events(capsys, tmp_path):

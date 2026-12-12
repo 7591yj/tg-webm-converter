@@ -111,10 +111,17 @@ class TgWebMConverter:
         args = [
             self.ffmpeg_command,
             "-y",
+            "-v",
+            "error",
+            "-nostdin",
+            "-c:v",
+            "libvpx-vp9",
             "-i",
             str(file_path),
             "-c:v",
             "libvpx-vp9",
+            "-cpu-used",
+            "4",
             "-b:v",
             bitrate,
             "-crf",
@@ -133,12 +140,13 @@ class TgWebMConverter:
         temp_output.replace(file_path)
         final_size = file_path.stat().st_size
         if final_size > max_size:
-            logging.warning(
+            logging.error(
                 "Could not reduce %s below %dKB. Final size: %dKB",
                 file_path.name,
                 max_size // 1024,
                 final_size // 1024,
             )
+            return False
         return True
 
     def _build_output_path(
@@ -235,142 +243,108 @@ class TgWebMConverter:
         )
         resolved_output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        if mode == "icon":
-            return self._convert_with_in_place_guard(
-                input_path,
-                resolved_output_path,
-                lambda safe_output_path: self._convert_to_icon_result(
-                    input_path, safe_output_path, asset_id
-                ),
-            )
-        if mode == "sticker":
-            return self._convert_with_in_place_guard(
-                input_path,
-                resolved_output_path,
-                lambda safe_output_path: self._convert_to_sticker_result(
-                    input_path, safe_output_path, asset_id
-                ),
+        if mode not in ("icon", "sticker"):
+            return ConversionResult(
+                asset_id=asset_id,
+                source_path=str(input_path),
+                mode=mode,
+                success=False,
+                error=f"Unsupported conversion mode: {mode}",
             )
 
-        return ConversionResult(
-            asset_id=asset_id,
-            source_path=str(input_path),
-            mode=mode,
-            success=False,
-            error=f"Unsupported conversion mode: {mode}",
+        return self._convert_with_in_place_guard(
+            input_path,
+            resolved_output_path,
+            lambda target: self._encode(input_path, target, mode, asset_id),
         )
 
-    def _convert_to_icon_result(
-        self, input_path: Path, output_path: Path, asset_id: Optional[str]
+    def _webm_decoder(self, input_path: Path) -> List[str]:
+        # FFmpeg's native VP8/VP9 decoders discard the WebM alpha plane.
+        if input_path.suffix.lower() != ".webm":
+            return []
+        codec = subprocess.check_output(
+            [
+                self.ffprobe_command,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name",
+                "-of",
+                "csv=p=0",
+                str(input_path),
+            ],
+            timeout=20,
+            text=True,
+        ).strip()
+        decoder = {"vp8": "libvpx", "vp9": "libvpx-vp9"}.get(codec)
+        return ["-c:v", decoder] if decoder else []
+
+    def _encode(
+        self,
+        input_path: Path,
+        output_path: Path,
+        mode: str,
+        asset_id: Optional[str],
     ) -> ConversionResult:
-        filter_str = (
-            "scale='min(100,iw)':'min(100,ih)':flags=lanczos,"
-            "pad=100:100:(ow-iw)/2:(oh-ih)/2:color=0x00000000"
+        result = ConversionResult(asset_id, str(input_path), mode, False)
+        icon = mode == "icon"
+        scale = (
+            "scale=100:100:force_original_aspect_ratio=decrease:flags=lanczos,"
+            "format=yuva420p,pad=100:100:(ow-iw)/2:(oh-ih)/2:color=black@0"
+            if icon
+            else "scale='if(gte(iw,ih),512,-1)':'if(gte(iw,ih),-1,512)':flags=lanczos"
         )
+        try:
+            decoder = self._webm_decoder(input_path)
+        except (OSError, subprocess.SubprocessError) as error:
+            return replace(result, error=f"Failed to inspect WebM: {error}")
 
         args = [
             self.ffmpeg_command,
             "-y",
+            "-v",
+            "error",
+            "-nostdin",
+            *decoder,
             "-i",
             str(input_path),
+            "-map",
+            "0:v:0",
             "-vf",
-            f"{filter_str},fps=30",
+            f"{scale},setsar=1,fps=30",
             "-t",
             "3",
             "-an",
             "-c:v",
             "libvpx-vp9",
+            "-cpu-used",
+            "4",
             "-b:v",
-            "128K",
+            "128K" if icon else "256K",
             "-crf",
-            "35",
+            "35" if icon else "30",
             "-pix_fmt",
             "yuva420p",
             str(output_path),
         ]
 
         if not self._run_command(args):
-            return ConversionResult(
-                asset_id=asset_id,
-                source_path=str(input_path),
-                mode="icon",
-                success=False,
-                error="ffmpeg failed during icon conversion",
+            return replace(
+                result, error=f"ffmpeg failed during {mode} conversion"
             )
 
         if not self._reduce_file_size(
-            output_path, self.ICON_MAX_SIZE, bitrate="96K", crf="45"
+            output_path,
+            self.ICON_MAX_SIZE if icon else self.STICKER_MAX_SIZE,
+            bitrate="96K" if icon else "200K",
+            crf="45" if icon else "35",
         ):
-            return ConversionResult(
-                asset_id=asset_id,
-                source_path=str(input_path),
-                mode="icon",
-                success=False,
-                error="Failed to reduce icon file size",
-            )
+            return replace(result, error=f"Failed to reduce {mode} file size")
 
-        return ConversionResult(
-            asset_id=asset_id,
-            source_path=str(input_path),
-            mode="icon",
-            success=True,
-            output_path=str(output_path),
-            size_bytes=output_path.stat().st_size,
-        )
-
-    def _convert_to_sticker_result(
-        self, input_path: Path, output_path: Path, asset_id: Optional[str]
-    ) -> ConversionResult:
-        scale_filter = (
-            "scale='if(gte(iw,ih),512,-1)':'if(gte(iw,ih),-1,512)'"
-            ":flags=lanczos"
-        )
-
-        args = [
-            self.ffmpeg_command,
-            "-y",
-            "-i",
-            str(input_path),
-            "-vf",
-            f"{scale_filter},fps=30",
-            "-t",
-            "3",
-            "-an",
-            "-c:v",
-            "libvpx-vp9",
-            "-b:v",
-            "256K",
-            "-crf",
-            "30",
-            "-pix_fmt",
-            "yuva420p",
-            str(output_path),
-        ]
-
-        if not self._run_command(args):
-            return ConversionResult(
-                asset_id=asset_id,
-                source_path=str(input_path),
-                mode="sticker",
-                success=False,
-                error="ffmpeg failed during sticker conversion",
-            )
-
-        if not self._reduce_file_size(
-            output_path, self.STICKER_MAX_SIZE, bitrate="200K", crf="35"
-        ):
-            return ConversionResult(
-                asset_id=asset_id,
-                source_path=str(input_path),
-                mode="sticker",
-                success=False,
-                error="Failed to reduce sticker file size",
-            )
-
-        return ConversionResult(
-            asset_id=asset_id,
-            source_path=str(input_path),
-            mode="sticker",
+        return replace(
+            result,
             success=True,
             output_path=str(output_path),
             size_bytes=output_path.stat().st_size,

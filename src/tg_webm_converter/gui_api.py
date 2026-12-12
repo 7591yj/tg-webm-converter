@@ -110,7 +110,8 @@ def run_from_request(payload: Dict) -> int:
 
 
 def main() -> int:
-    payload = json.load(sys.stdin)
+    # Electron writes UTF-8 bytes even on systems with another default code page.
+    payload = json.load(sys.stdin.buffer)
     return run_from_request(payload)
 
 
