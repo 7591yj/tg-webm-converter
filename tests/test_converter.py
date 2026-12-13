@@ -327,8 +327,13 @@ def test_convert_file_accepts_webm_input_for_sticker(converter, tmp_path, codec,
     assert result.asset_id == "asset-1"
     assert result.output_path == str(output_path)
     args = run_mock.call_args.args[0]
-    assert args[args.index("-i") - 2 : args.index("-i")] == ["-c:v", decoder]
-    assert args[args.index("-cpu-used") + 1] == "4"
+    before_input = args[:args.index("-i")]
+    assert before_input[before_input.index("-c:v") + 1] == decoder
+    assert before_input[before_input.index("-threads") + 1] == "1"
+    assert "-xerror" in before_input
+    assert args[args.index("-deadline") + 1] == "realtime"
+    assert args[args.index("-cpu-used") + 1] == "8"
+    assert args[args.index("-row-mt") + 1] == "1"
 
 
 def test_convert_file_returns_icon_failure_when_ffmpeg_fails(converter, tmp_path):
@@ -488,3 +493,19 @@ def test_convert_to_sticker_wrapper_returns_boolean(converter):
         assert converter.convert_to_sticker("/tmp/icon.png") is False
 
     convert_file_mock.assert_called_once_with("/tmp/icon.png", "sticker")
+
+
+def test_only_skip_alpha_after_reaching_png_image_data(converter, tmp_path):
+    def chunk(kind, data):
+        return len(data).to_bytes(4, "big") + kind + data + bytes(4)
+
+    png = tmp_path / "test.png"
+    header = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", bytes(9) + b"\x02" + bytes(3))
+    end = chunk(b"IDAT", b"")
+    png.write_bytes(header + end)
+    assert not converter._needs_alpha(png, "sticker")
+    for text in (b"IDAT", bytes(70000)):
+        png.write_bytes(header + chunk(b"tEXt", text) + chunk(b"tRNS", bytes(6)) + end)
+        assert converter._needs_alpha(png, "sticker")
+    assert converter._needs_alpha(tmp_path / "transparent.bmp", "sticker")
+    assert converter._needs_alpha(tmp_path / "transparent.mp4", "sticker")

@@ -51,11 +51,13 @@ class TgWebMConverter:
         output_dir: str = "./webm",
         ffmpeg_command: str = "ffmpeg",
         ffprobe_command: str = "ffprobe",
+        ffmpeg_threads: int = 2,
     ):
         self.output_dir = Path(output_dir).resolve()
         self.output_dir.mkdir(exist_ok=True, parents=True)
         self.ffmpeg_command = ffmpeg_command
         self.ffprobe_command = ffprobe_command
+        self.ffmpeg_threads = max(1, ffmpeg_threads)
         self._check_dependencies()
 
     def _check_dependencies(self) -> None:
@@ -97,7 +99,12 @@ class TgWebMConverter:
         return input_path.suffix.lower() in self.SUPPORTED_EXTENSIONS
 
     def _reduce_file_size(
-        self, file_path: Path, max_size: int, bitrate: str, crf: str
+        self,
+        file_path: Path,
+        max_size: int,
+        bitrate: str,
+        crf: str,
+        pix_fmt: str = "yuva420p",
     ) -> bool:
         if file_path.stat().st_size <= max_size:
             return True
@@ -114,20 +121,31 @@ class TgWebMConverter:
             "-v",
             "error",
             "-nostdin",
+            "-xerror",
             "-c:v",
             "libvpx-vp9",
+            "-threads",
+            "1",
+            "-filter_threads",
+            "1",
             "-i",
             str(file_path),
             "-c:v",
             "libvpx-vp9",
+            "-deadline",
+            "good",
             "-cpu-used",
             "4",
+            "-row-mt",
+            "1",
+            "-threads",
+            str(self.ffmpeg_threads),
             "-b:v",
             bitrate,
             "-crf",
             crf,
             "-pix_fmt",
-            "yuva420p",
+            pix_fmt,
             str(temp_output),
         ]
 
@@ -258,26 +276,78 @@ class TgWebMConverter:
             lambda target: self._encode(input_path, target, mode, asset_id),
         )
 
+    @staticmethod
+    def _detect_webm_codec_fast(input_path: Path) -> Optional[str]:
+        try:
+            with input_path.open("rb") as handle:
+                header = handle.read(8192)
+        except OSError:
+            return None
+        if len(header) < 16 or not header.startswith(b"\x1a\x45\xdf\xa3"):
+            return None
+        tracks_pos = header.find(b"\x16\x54\xae\x6b")
+        if tracks_pos == -1:
+            return None
+        tracks_slice = header[tracks_pos:]
+        if b"\x86\x85V_VP9" in tracks_slice:
+            return "vp9"
+        if b"\x86\x85V_VP8" in tracks_slice:
+            return "vp8"
+        return None
+
+    @staticmethod
+    def _needs_alpha(input_path: Path, mode: str) -> bool:
+        if mode == "icon":
+            return True
+        suffix = input_path.suffix.lower()
+        if suffix in (".jpg", ".jpeg"):
+            return False
+        if suffix != ".png":
+            return True
+        try:
+            with input_path.open("rb") as handle:
+                header = handle.read(65536)
+        except OSError:
+            return True
+        if (
+            len(header) < 33
+            or header[:8] != b"\x89PNG\r\n\x1a\n"
+            or header[25] not in (0, 2)
+        ):
+            return True
+        # Only a complete walk to IDAT can rule out a color-key tRNS chunk.
+        offset = 8
+        while offset + 8 <= len(header):
+            kind = header[offset + 4 : offset + 8]
+            if kind == b"tRNS":
+                return True
+            if kind == b"IDAT":
+                return False
+            offset += 12 + int.from_bytes(header[offset : offset + 4], "big")
+        return True
+
     def _webm_decoder(self, input_path: Path) -> List[str]:
         # FFmpeg's native VP8/VP9 decoders discard the WebM alpha plane.
         if input_path.suffix.lower() != ".webm":
             return []
-        codec = subprocess.check_output(
-            [
-                self.ffprobe_command,
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "stream=codec_name",
-                "-of",
-                "csv=p=0",
-                str(input_path),
-            ],
-            timeout=20,
-            text=True,
-        ).strip()
+        codec = self._detect_webm_codec_fast(input_path)
+        if codec is None:
+            codec = subprocess.check_output(
+                [
+                    self.ffprobe_command,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=codec_name",
+                    "-of",
+                    "csv=p=0",
+                    str(input_path),
+                ],
+                timeout=20,
+                text=True,
+            ).strip()
         decoder = {"vp8": "libvpx", "vp9": "libvpx-vp9"}.get(codec)
         return ["-c:v", decoder] if decoder else []
 
@@ -301,13 +371,19 @@ class TgWebMConverter:
         except (OSError, subprocess.SubprocessError) as error:
             return replace(result, error=f"Failed to inspect WebM: {error}")
 
+        pix_fmt = "yuva420p" if self._needs_alpha(input_path, mode) else "yuv420p"
         args = [
             self.ffmpeg_command,
             "-y",
             "-v",
             "error",
             "-nostdin",
+            "-xerror",
             *decoder,
+            "-threads",
+            "1",
+            "-filter_threads",
+            "1",
             "-i",
             str(input_path),
             "-map",
@@ -319,14 +395,26 @@ class TgWebMConverter:
             "-an",
             "-c:v",
             "libvpx-vp9",
+            "-deadline",
+            "realtime",
             "-cpu-used",
-            "4",
+            "8",
+            "-row-mt",
+            "1",
+            "-tile-columns",
+            "2",
+            "-lag-in-frames",
+            "0",
+            "-auto-alt-ref",
+            "0",
+            "-threads",
+            str(self.ffmpeg_threads),
             "-b:v",
             "128K" if icon else "256K",
             "-crf",
             "35" if icon else "30",
             "-pix_fmt",
-            "yuva420p",
+            pix_fmt,
             str(output_path),
         ]
 
@@ -340,6 +428,7 @@ class TgWebMConverter:
             self.ICON_MAX_SIZE if icon else self.STICKER_MAX_SIZE,
             bitrate="96K" if icon else "200K",
             crf="45" if icon else "35",
+            pix_fmt=pix_fmt,
         ):
             return replace(result, error=f"Failed to reduce {mode} file size")
 
