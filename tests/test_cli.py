@@ -22,7 +22,7 @@ class TestCLI:
         mock_instance.run.return_value = True  # Simulate success
 
         with pytest.raises(SystemExit) as exc_info:
-            main()
+            run_main_with_args([])
 
         assert exc_info.value.code == 0
         mock_runner_class.assert_called_once()

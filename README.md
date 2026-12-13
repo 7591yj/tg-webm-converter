@@ -19,7 +19,7 @@ Convert images to Telegram WebM stickers.
 ## Requirements
 
 - Python 3.8+
-- FFmpeg
+- FFmpeg 9 and ffprobe with libvpx support for VP8 and VP9
 
 This application requires [FFmpeg](https://ffmpeg.org/) to be installed on your system.
 FFmpeg is open-source software licensed under the LGPLv2.1/GPLv2 (or later).
